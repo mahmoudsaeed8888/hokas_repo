@@ -63,5 +63,5 @@ Download the POSTMAN collection from [/assets/mini-rag-app.postman_collection.js
 ## Install pydantic-settings==2.2.1
 ```bash 
 cd src 
-pip install -r Rquirements.txt
+pip install -r Requirements.txt
 ```

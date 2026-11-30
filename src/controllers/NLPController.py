@@ -7,21 +7,20 @@ from stores.LLM import DocumentTypeEnum
 from stores.LLM.templates import TemplateParser
 import json
 import asyncio
-
-from sentence_transformers import CrossEncoder   
-
+import re
 from rank_bm25 import BM25Okapi
 
 class nlp_controller(BaseController):
-    def __init__(self,generation_client,vectordb_client,embedding_client,template_parser):
+    def __init__(self,generation_client,vectordb_client,embedding_client,template_parser,reranker=None, bm25_cache=None):
         super().__init__()
         
         self.vectordb_client = vectordb_client
         self.embedding_client = embedding_client
         self.generation_client = generation_client
         self.template_parser = template_parser
+        self.reranker = reranker
+        self._bm25_cache = bm25_cache if bm25_cache is not None else {}
 
-        self.reranker = CrossEncoder("BAAI/bge-reranker-v2-m3")
 
     def create_collection_name(self, project_id: str):
        return f"collection_{self.embedding_client.embedding_size}_{project_id}".strip()
@@ -73,6 +72,34 @@ class nlp_controller(BaseController):
             metadata=metadata,
             record_ids=chunks_ids,
         )
+
+    def reciprocal_rank_fusion(self ,results_lists, k=60):
+            scores = {}
+            items = {}
+            for results in results_lists:
+                for rank, r in enumerate(results, start=1):
+                    key = r.chunk_id  
+                    items[key] = r
+                    scores[key] = scores.get(key, 0) + 1 / (k + rank)
+            ranked = sorted(scores, key=scores.get, reverse=True)
+            return [items[key] for key in ranked]
+    
+        
+    
+    async def keyword_search(self, collection_name: str, text: str, limit: int):
+            # بتجيب كل chunks الـ collection (حسب الـ API عندك)
+            all_chunks = await self.vectordb_client.get_all_chunks(collection_name)
+            if not all_chunks:
+                return []
+    
+            tokenized_corpus = [c.text.lower().split() for c in all_chunks]
+            bm25 = BM25Okapi(tokenized_corpus)
+    
+            scores = bm25.get_scores(text.lower().split())
+            top_idx = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:limit]
+            return [all_chunks[i] for i in top_idx if scores[i] > 0]
+    
+    
     
     async def search_vector_db_collection(self, project: Project, text: str, limit: int = 5, candidates_k: int = 30):
         collection_name = self.create_collection_name(project_id=project.project_id)
@@ -96,7 +123,7 @@ class nlp_controller(BaseController):
 
         # 3) Fusion
        
-        fused = self.reciprocal_rank_fusion([dense_results or [], sparse_results])[:candidates_k]
+        fused = self.reciprocal_rank_fusion([dense_results or [], sparse_results])[:candidates_k]  # Default limit = 30 
 
         dense_ids  = [r.chunk_id for r in (dense_results or [])]
         sparse_ids = [r.chunk_id for r in sparse_results]
@@ -126,84 +153,68 @@ class nlp_controller(BaseController):
     
 
     async def answer_rag_question(self, project: Project, query: str, limit: int = 8, chunk_model=None):
+        
+        answer, full_prompt, chat_History = None, None, None
     
-        answer , full_prompt , chat_History = None , None ,None 
-
         Retrieved_documents = await self.search_vector_db_collection(
-            project=project,
-            text = query,
-            limit = limit
+            project=project, text=query, limit=limit
         )
-        if not Retrieved_documents or len(Retrieved_documents) == 0 :
-            return  answer , full_prompt , chat_History 
-
+        if not Retrieved_documents:
+            return answer, full_prompt, chat_History
+    
+        # --- فلترة بالـ reranker score ---
+        MIN_SCORE = 0.3        # اظبطه حسب مدى scores الموديل عندك
+        docs = [d for d in Retrieved_documents if d["score"] >= MIN_SCORE]
+        if docs:
+            top = docs[0]["score"]
+            docs = [d for d in docs if d["score"] >= 0.4 * top]
+        if not docs:
+            return "I couldn't find this in the provided documents.", None, None
+    
+        # --- أول 3 parents مختلفين ---
         parent_ids = []
-        for doc in Retrieved_documents:
+        for doc in docs:
             pid = (doc.get("metadata") or {}).get("chunk_parent_id")
             if pid is not None and pid not in parent_ids:
                 parent_ids.append(pid)
             if len(parent_ids) == 3:
                 break
-
+            
         parents = await chunk_model.get_chunks_by_ids(parent_ids)
         if not parents:
-                 return answer, full_prompt, chat_History 
-         
-        system_prompt = self.template_parser.get("rag","system_prompt",{})
-
-
-        document_prompt = "\n".join([
-        self.template_parser.get("rag", "document_prompt", {
-        "doc_num": idx + 1,
-        "chunk_text": p.chunk_text,
-    })
-    for idx, p in enumerate(parents)
-])
-
-        footer_prompt = self.template_parser.get("rag","footer_prompt",{
-            "query": query
-        })
-
-        chat_History= [
-             self.generation_client.construct_prompt(
-                 prompt = system_prompt, 
-                 role= self.generation_client.enums.SYSTEM.value
-             )
-        ]
-
-        full_prompt="\n\n".join([document_prompt,footer_prompt])
-
-        answer = self.generation_client.generate_text( 
-            prompt = full_prompt , 
-            chat_history=chat_History,
-            )
-
-        return answer ,full_prompt , chat_History
-
-
-    def reciprocal_rank_fusion(self ,results_lists, k=60):
-        scores = {}
-        items = {}
-        for results in results_lists:
-            for rank, r in enumerate(results, start=1):
-                key = r.chunk_id  
-                items[key] = r
-                scores[key] = scores.get(key, 0) + 1 / (k + rank)
-        ranked = sorted(scores, key=scores.get, reverse=True)
-        return [items[key] for key in ranked]
-
+            return answer, full_prompt, chat_History
     
-
-    async def keyword_search(self, collection_name: str, text: str, limit: int):
-        # بتجيب كل chunks الـ collection (حسب الـ API عندك)
-        all_chunks = await self.vectordb_client.get_all_chunks(collection_name)
-        if not all_chunks:
-            return []
-
-        tokenized_corpus = [c.text.lower().split() for c in all_chunks]
-        bm25 = BM25Okapi(tokenized_corpus)
-
-        scores = bm25.get_scores(text.lower().split())
-        top_idx = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:limit]
-        return [all_chunks[i] for i in top_idx if scores[i] > 0]
-
+        # --- نفس ترتيب الـ reranker ---
+        by_id = {p.chunk_id: p for p in parents}      # اتأكد من اسم الـ id
+        parents = [by_id[i] for i in parent_ids if i in by_id]
+        if not parents:
+            return answer, full_prompt, chat_History
+    
+        system_prompt = self.template_parser.get("rag", "system_prompt", {})
+    
+        document_prompt = "\n".join([
+            self.template_parser.get("rag", "document_prompt", {
+                "doc_num": idx + 1,
+                "chunk_text": p.chunk_text,
+            })
+            for idx, p in enumerate(parents)
+        ])
+    
+        footer_prompt = self.template_parser.get("rag", "footer_prompt", {"query": query})
+    
+        chat_History = [
+            self.generation_client.construct_prompt(
+                prompt=system_prompt,
+                role=self.generation_client.enums.SYSTEM.value
+            )
+        ]
+    
+        full_prompt = "\n\n".join([document_prompt, footer_prompt])
+    
+        answer = await asyncio.to_thread(
+            self.generation_client.generate_text,
+            prompt=full_prompt,
+            chat_history=chat_History,
+        )
+    
+        return answer, full_prompt, chat_History
